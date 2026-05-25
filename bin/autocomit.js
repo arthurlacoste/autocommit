@@ -1,5 +1,9 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
+import dotenv from 'dotenv';
+
+// Load environment variables from .env file
+dotenv.config();
 
 const DEFAULT_MODEL = process.env.AUTOCOMIT_MODEL || 'gpt-oss:20b';
 const DEFAULT_OLLAMA_URL = process.env.OLLAMA_URL || 'http://127.0.0.1:11434';
