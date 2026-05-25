@@ -1,0 +1,17 @@
+{
+  "name": "autocommit",
+  "version": "0.1.0",
+  "description": "Generate a git commit summary from staged diffs with Ollama, then commit and push.",
+  "type": "module",
+  "bin": {
+    "acm": "./bin/autocomit.js"
+  },
+  "scripts": {
+    "start": "node ./bin/autocomit.js",
+    "check": "node --check ./bin/autocomit.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}
