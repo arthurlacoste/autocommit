@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import dotenv from 'dotenv';
+import { generateCommitMessage, sanitizeCommitMessage } from '../lib/model-provider.js';
 
 // Load environment variables from .env file
 dotenv.config();
@@ -9,6 +10,7 @@ const DEFAULT_MODEL = process.env.AUTOCOMIT_MODEL || 'gpt-oss:20b';
 const DEFAULT_OLLAMA_URL = process.env.OLLAMA_URL || 'http://127.0.0.1:11434';
 const MAX_DIFF_CHARS = Number(process.env.AUTOCOMIT_MAX_DIFF_CHARS || 60000);
 const OLLAMA_TIMEOUT_MS = Number(process.env.AUTOCOMIT_OLLAMA_TIMEOUT_MS || 120000);
+const FOUNDATION_TIMEOUT_MS = Number(process.env.AUTOCOMIT_FOUNDATION_TIMEOUT_MS || 30000);
 
 function logStep(message) {
   console.error(`[acm] ${message}`);
@@ -58,13 +60,13 @@ Usage:
 What it does:
   1. Stages all current changes with git add -A, unless --no-stage is provided.
   2. Reads the staged git diff with git diff --cached.
-  3. Sends the diff to Ollama to generate a concise commit message.
+  3. On macOS, tries Apple Foundation Models: PCC, then on-device. Falls back to Ollama.
   4. Runs git commit with that message.
   5. Runs git push, unless --no-push is provided.
 
 Notes:
   Use --no-stage if you want to stage files manually first.
-  Set AUTOCOMIT_MODEL, OLLAMA_URL, AUTOCOMIT_MAX_DIFF_CHARS, or AUTOCOMIT_OLLAMA_TIMEOUT_MS to override defaults.
+  Set AUTOCOMIT_MODEL, OLLAMA_URL, AUTOCOMIT_MAX_DIFF_CHARS, AUTOCOMIT_FOUNDATION_TIMEOUT_MS, or AUTOCOMIT_OLLAMA_TIMEOUT_MS to override defaults.
 `);
 }
 
@@ -126,7 +128,7 @@ ${truncateDiff(diff)}
 `;
 }
 
-async function askOllama({ ollamaUrl, model, prompt }) {
+async function askOllama({ ollamaUrl, model, prompt, retried }) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), OLLAMA_TIMEOUT_MS);
 
@@ -149,6 +151,35 @@ async function askOllama({ ollamaUrl, model, prompt }) {
     if (error.name === 'AbortError') {
       throw new Error(`Ollama did not answer after ${Math.round(OLLAMA_TIMEOUT_MS / 1000)}s. Check that Ollama is running and that the model is available.`);
     }
+    const isConnRefused =
+      error?.cause?.code === 'ECONNREFUSED' ||
+      error?.cause?.code === 'ECONNRESET' ||
+      error.message?.includes('ECONNREFUSED') ||
+      error.message?.includes('connect');
+
+    if (isConnRefused && !retried) {
+      clearTimeout(timeout);
+      logStep('Ollama is not running. Starting ollama serve...');
+      const child = spawn('ollama', ['serve'], {
+        stdio: 'ignore',
+        detached: true,
+      });
+      child.unref();
+      logStep('Waiting for Ollama to be ready...');
+      for (let i = 0; i < 30; i++) {
+        try {
+          const res = await fetch(`${ollamaUrl.replace(/\/$/, '')}/api/tags`, { signal: AbortSignal.timeout(2000) });
+          if (res.ok) {
+            logStep('Ollama is ready. Retrying...');
+            return askOllama({ ollamaUrl, model, prompt, retried: true });
+          }
+        } catch {
+          // not ready yet
+        }
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+      throw new Error('Failed to start Ollama. Please start it manually with "ollama serve".');
+    }
     throw error;
   } finally {
     clearTimeout(timeout);
@@ -163,13 +194,6 @@ async function askOllama({ ollamaUrl, model, prompt }) {
   const message = String(payload.response || '').trim();
   if (!message) throw new Error('Ollama returned an empty commit message.');
   return sanitizeCommitMessage(message);
-}
-
-function sanitizeCommitMessage(message) {
-  return message
-    .replace(/^```[a-zA-Z]*\n?/, '')
-    .replace(/```$/, '')
-    .trim();
 }
 
 function commit(message) {
@@ -196,9 +220,18 @@ async function main() {
   logStep(`Staged files:\n${nameStatus}`);
   logStep(`Diff size: ${diff.length} characters${diff.length > MAX_DIFF_CHARS ? `, truncated to ${MAX_DIFF_CHARS}` : ''}.`);
   const prompt = buildPrompt(nameStatus, diff);
-  logStep(`Calling Ollama at ${opts.ollamaUrl} with model ${opts.model}...`);
-  const message = await askOllama({ ollamaUrl: opts.ollamaUrl, model: opts.model, prompt });
-  logStep('Ollama answered.');
+  const { message, provider } = await generateCommitMessage({
+    prompt,
+    foundationTimeoutMs: FOUNDATION_TIMEOUT_MS,
+    log: logStep,
+    askOllama: async () => {
+      logStep(`Calling Ollama at ${opts.ollamaUrl} with model ${opts.model}...`);
+      const result = await askOllama({ ollamaUrl: opts.ollamaUrl, model: opts.model, prompt });
+      logStep('Ollama answered.');
+      return result;
+    },
+  });
+  logStep(`Commit message generated with ${provider}.`);
 
   console.log('\nGenerated commit message:\n');
   console.log(message);
