@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync, spawn } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import dotenv from 'dotenv';
 import { generateCommitMessage, sanitizeCommitMessage } from '../lib/model-provider.js';
 
@@ -24,13 +25,14 @@ function runGit(args, options = {}) {
   });
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const opts = {
     model: DEFAULT_MODEL,
     ollamaUrl: DEFAULT_OLLAMA_URL,
     dryRun: false,
     noPush: false,
     noStage: false,
+    issueNumber: null,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -43,6 +45,8 @@ function parseArgs(argv) {
     else if (arg === '-h' || arg === '--help') {
       printHelp();
       process.exit(0);
+    } else if (/^\d+$/.test(arg) && opts.issueNumber === null) {
+      opts.issueNumber = arg;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
@@ -55,7 +59,7 @@ function printHelp() {
   console.log(`acm
 
 Usage:
-  acm [--model gpt-oss:20b] [--ollama-url http://127.0.0.1:11434] [--no-stage] [--no-push] [--dry-run]
+  acm [issueNumber] [--model gpt-oss:20b] [--ollama-url http://127.0.0.1:11434] [--no-stage] [--no-push] [--dry-run]
 
 What it does:
   1. Stages all current changes with git add -A, unless --no-stage is provided.
@@ -104,7 +108,7 @@ function truncateDiff(diff) {
   return `${diff.slice(0, MAX_DIFF_CHARS)}\n\n[Diff truncated at ${MAX_DIFF_CHARS} characters]`;
 }
 
-function buildPrompt(nameStatus, diff) {
+function buildPrompt(nameStatus, diff, issueNumber) {
   return `You write excellent git commit messages.
 
 Return only the commit message. Use this format:
@@ -119,6 +123,7 @@ Rules:
 - Do not mention that you are an AI.
 - Do not wrap the answer in quotes or markdown fences.
 - Base the message only on the staged diff.
+- If an issue number is provided, it is ${issueNumber}.
 
 Staged files:
 ${nameStatus}
@@ -196,10 +201,28 @@ async function askOllama({ ollamaUrl, model, prompt, retried }) {
   return sanitizeCommitMessage(message);
 }
 
-function commit(message) {
+export function formatCommitMessage(message, issueNumber, model) {
   const parts = message.split(/\n+/).map((line) => line.trim()).filter(Boolean);
-  const subject = parts[0];
-  const body = parts.slice(1).join('\n');
+  let subject = parts[0];
+  let body = parts.slice(1).join('\n');
+
+  if (issueNumber) {
+    const issueRef = `#${issueNumber}`;
+    if (!subject.includes(issueRef)) subject = `${subject} ${issueRef}`;
+    if (!body.includes(`Close ${issueRef}`)) {
+      body = body ? `${body}\n\nClose ${issueRef}` : `Close ${issueRef}`;
+    }
+  }
+
+  if (model && !body.includes(`Generated-by: ${model}`)) {
+    body = body ? `${body}\n\nGenerated-by: ${model}` : `Generated-by: ${model}`;
+  }
+
+  return { subject, body };
+}
+
+function commit(message, issueNumber, model) {
+  const { subject, body } = formatCommitMessage(message, issueNumber, model);
 
   if (body) {
     runGit(['commit', '-m', subject, '-m', body], { stdio: 'inherit' });
@@ -219,7 +242,7 @@ async function main() {
   const { nameStatus, diff } = getStagedDiff();
   logStep(`Staged files:\n${nameStatus}`);
   logStep(`Diff size: ${diff.length} characters${diff.length > MAX_DIFF_CHARS ? `, truncated to ${MAX_DIFF_CHARS}` : ''}.`);
-  const prompt = buildPrompt(nameStatus, diff);
+  const prompt = buildPrompt(nameStatus, diff, opts.issueNumber);
   const { message, provider } = await generateCommitMessage({
     prompt,
     foundationTimeoutMs: FOUNDATION_TIMEOUT_MS,
@@ -231,10 +254,17 @@ async function main() {
       return result;
     },
   });
-  logStep(`Commit message generated with ${provider}.`);
+  const model = provider === 'ollama'
+    ? opts.model
+    : provider === 'foundation:pcc'
+      ? 'Apple FM PCC'
+      : 'Apple Foundation Model local';
+  const formattedMessage = formatCommitMessage(message, opts.issueNumber, model);
+  logStep(`Commit message generated with ${model}.`);
 
   console.log('\nGenerated commit message:\n');
-  console.log(message);
+  console.log(formattedMessage.subject);
+  if (formattedMessage.body) console.log(`\n${formattedMessage.body}`);
   console.log('');
 
   if (opts.dryRun) {
@@ -244,7 +274,7 @@ async function main() {
 
   logStep('Auto-yes enabled by default, running git commit without confirmation.');
   logStep('Running git commit...');
-  commit(message);
+  commit(message, opts.issueNumber, model);
   if (!opts.noPush) {
     logStep('Running git push...');
     push();
@@ -253,7 +283,12 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(`autocomit: ${error.message}`);
-  process.exit(1);
-});
+const isDirectExecution = process.argv[1]
+  && import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isDirectExecution) {
+  main().catch((error) => {
+    console.error(`autocomit: ${error.message}`);
+    process.exit(1);
+  });
+}
